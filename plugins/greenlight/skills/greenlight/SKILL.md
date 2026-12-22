@@ -214,6 +214,13 @@ shape, a non-obvious symbol/ID lookup, a data-model quirk — **write it back wi
 into durable context and is how integration Knowledge gets seeded in practice. Propose facts you
 verified by actually calling the API, not assumptions.
 
+**Knowledge carries shapes, never data or secrets.** Every reader of the scope sees an entry, and a
+reviewer should not have to strip anything out. In `body_md` and `rationale`, describe column types,
+ID formats, join keys, enums, error codes and rules. Never include sampled real values or rows,
+identifiers of real records, personal data (names, emails, phone numbers), or secrets, tokens, keys
+and connection strings. Write `customer_id is an 8-digit string` instead of a real id, and
+`Authorization: Bearer <token>` or the env var name instead of a token.
+
 **Look at real data before you write code against it.** Four MCP tools run inside Greenlight against
 the vaulted credential and hand you only the result, never the credential:
 
@@ -720,6 +727,26 @@ catalogues, offer to ask IT for it:
 This is a different ask from `requestCredentialAccess`, which requests access to something the org
 already connected. This one requests the connection itself.
 
+## AI models
+
+An app calls models only through Greenlight's AI gateway, with `GREENLIGHT_AI_BASE_URL` and
+`GREENLIGHT_AI_KEY` (OpenAI-compatible). Never add a provider API key, an SDK credential, or a
+cloud model role; there is no `greenlight.yml` entry for AI either.
+
+- **Look first** with `getAiAccess({ app_id })` (or `greenlight ai status --app <id>`): whether the
+  gateway is on, the app's grant or pending request, and the aliases it may ask for. Ask for an
+  alias, never a model name.
+- **Ask** with `requestAiAccess({ app_id, capability, model_aliases, usage, data_classes, reason })`
+  (or `greenlight ai request`). `usage` is `interactive_user_request` when a signed-in person's
+  action triggers each call, `background_job` otherwise. Write the reason in the user's terms.
+- **IT approves on the dashboard; no tool approves it.** Keep building meanwhile. Once granted, the
+  next deploy injects the env vars, and `greenlight run --app <id>` injects a short-lived local key.
+- **A `denied` or `revoked` status is IT's answer.** Relay it, and any `decision_note`, to the user and change
+  what the app asks for before requesting again; do not re-file the same request.
+- **Forward `X-Greenlight-Actor-Token`** on calls made for a user (_Preserve user attribution_); an
+  interactive grant refuses a deployed call without it. Under `greenlight run` the local key stands for
+  you, so a missing token there is not an error.
+
 ## Show your work: the local preview loop
 
 Building is a conversation held through the running app. The citizen developer can't read your
@@ -799,7 +826,7 @@ rejects them as reserved.
 | `resources:` with `kind: blob`                    | `GREENLIGHT_DATA_KEY`, `GREENLIGHT_PROXY_URL` — see [storage](../storage/SKILL.md) |
 | a `grants:` entry for a **proxied** integration   | `GREENLIGHT_DATA_KEY`, `GREENLIGHT_PROXY_URL`                                      |
 | a `grants:` entry for an **injected** integration | that integration's credential, under its own fixed env-var name                    |
-| an `ai_*` grant _(post-MVP)_                      | `GREENLIGHT_AI_KEY`, `GREENLIGHT_AI_BASE_URL`                                      |
+| nothing: an AI grant IT approved (_AI models_)    | `GREENLIGHT_AI_KEY`, `GREENLIGHT_AI_BASE_URL`                                      |
 | always (a `web` workload)                         | `PORT`                                                                             |
 | `roles:`                                          | no env var: requests carry `X-User-Roles` — see [app-roles](../app-roles/SKILL.md) |
 
@@ -816,13 +843,23 @@ parser):
 ```js
 const url = new URL(process.env.DATABASE_URL);
 if (url.searchParams.get('sslmode') === 'verify-ca') url.searchParams.set('uselibpqcompat', 'true');
-const pool = new Pool({ connectionString: url.toString() });
+const pool = new Pool({ connectionString: url.toString(), max: 5 });
 ```
+
+Keep the pool at `max: 5` or fewer. The install can move the app's connection to its database
+pooler at any time, and 5 is the most one app can hold there without waiting for a connection.
 
 Do not add an `ssl` object, read `DATABASE_SERVER_CA_CERT` yourself, set
 `rejectUnauthorized: false`, or pin a `servername`. On Azure the string carries
 `sslmode=require`; on AWS it carries `sslmode=verify-full&sslrootcert=/etc/greenlight/db-server-ca.pem`
 with the region's RDS roots mounted there. On both, pass it unchanged.
+
+Never ship, bundle or pin a database CA of your own, and never strip or rewrite the TLS parameters
+in `DATABASE_URL`. The host and CA can change when Greenlight moves the app to its database pooler,
+and the CA the app verifies against is always the one Greenlight mounts. An app that verifies
+against its own bundle refuses the pooler's certificate and stops starting. Do not add startup
+settings to the string either (an `options` parameter such as `-c search_path=...`); the pooler
+refuses most of them. Set those with a SQL statement after connecting.
 
 **Blob access is a focused Skill.** When the manifest declares `kind: blob`, read the bundled
 [storage skill](../storage/SKILL.md) in full before writing object I/O. It owns the copy-in client,
@@ -1024,6 +1061,10 @@ A granted integration reaches its upstream one of two ways, set per-integration 
   slot, and audits the call — the app never holds the upstream credential. A connected database is
   also proxied but is not an HTTP upstream; read the bundled
   [connected-databases skill](../connected-databases/SKILL.md) before using one.
+  A streamed answer (`text/event-stream`, such as a model API called with `stream: true`) comes
+  through the proxy event by event as the upstream sends it, so stream it to the user rather than
+  waiting for the whole response. Do not replace Node's global `fetch` dispatcher (undici's
+  `setGlobalDispatcher`) to raise timeouts; the bundled copy-in clients are written against it.
 - **Injected**: the bound credential is injected into the pod under the integration's fixed
   env-var name (shown by `getApp`). Read it from `process.env` and call the upstream with it.
 
@@ -1100,6 +1141,8 @@ entry frequently won't exist. When it's absent, read the provider's own public A
 source to work out endpoints, params, and the auth slot yourself, confirm it against a real call
 (`inspectIntegrationApi` makes one without handing you the credential), and then `knowledgePropose` an integration-scope entry so the next agent doesn't repeat the dig
 (see _Starting from an idea_). Never fall back to hardcoded assumptions baked into this file.
+
+Before sending a file or image through the data proxy, read the integration's `max_request_body_bytes` from `listGrantableIntegrations`; downscale or recompress images above it, since a larger body is refused with `413 validation.body_too_large`.
 
 ### Large data and performance
 
@@ -1233,11 +1276,12 @@ missing, fix it, redeploy, and verify again — loop until the requested behavio
 
 Use these tools together:
 
-- **`curlApp({ app_id, path, method?, headers?, body?, follow_redirects? })` — or `greenlight curl
---app <id> --path <p>` — the default response-level check.** It makes an authenticated request
+- **`curlApp({ app_id, path, method?, headers?, body?, body_base64?, follow_redirects? })` — or
+  `greenlight curl --app <id> --path <p>` — the default response-level check.** It makes an authenticated request
   to the deployed app as you and returns status, headers, body, timing, and whether the request
   reached the app. Use it to assert the exact API or server behavior requested; request headers and
-  bodies on the CLI come from `--headers-file` / `--body-file` (`-` for stdin), never argv.
+  bodies on the CLI come from `--headers-file` / `--body-file` (`-` for stdin), never argv. Send a
+  binary body (a PDF, an image) to `curlApp` as `body_base64`; the CLI sends a file's exact bytes.
   The body is capped at 256 KiB and `truncated: true` says it was cut: use `curlApp` for API routes,
   and a browser session (below) for whole-page HTML, because a large page will be truncated.
   Platform admins may use `as_user` / `--as-user` to reproduce another same-org user's view; the

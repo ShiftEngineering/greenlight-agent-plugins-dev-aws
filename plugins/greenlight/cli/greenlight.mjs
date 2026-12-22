@@ -3728,7 +3728,7 @@ var require_schemes = __commonJS({
       urnComponent.nss = (uuidComponent.uuid || "").toLowerCase();
       return urnComponent;
     }
-    var http = (
+    var http2 = (
       /** @type {SchemeHandler} */
       {
         scheme: "http",
@@ -3741,7 +3741,7 @@ var require_schemes = __commonJS({
       /** @type {SchemeHandler} */
       {
         scheme: "https",
-        domainHost: http.domainHost,
+        domainHost: http2.domainHost,
         parse: httpParse,
         serialize: httpSerialize
       }
@@ -3785,7 +3785,7 @@ var require_schemes = __commonJS({
     var SCHEMES = (
       /** @type {Record<SchemeName, SchemeHandler>} */
       {
-        http,
+        http: http2,
         https,
         ws,
         wss,
@@ -17139,12 +17139,6 @@ function stripOneTrailingNewline(value) {
 
 // packages/cli/src/commands/curl.ts
 var HEADERS_FILE_FIELD = "__headers_file";
-var CURL_PAYLOAD = {
-  field: "body",
-  fileFlag: "body-file",
-  required: false,
-  describe: "HTTP request body."
-};
 var CURL_FLAGS = {
   app: {
     field: "app_id",
@@ -17197,11 +17191,65 @@ async function cmdCurl(apiBase, args, global, deps = {}) {
   if (typeof headersFile === "string") {
     input["headers"] = readHeadersFile(headersFile, deps.readHeadersFile);
   }
-  Object.assign(input, await resolvePayload(parsed, CURL_PAYLOAD, deps));
+  Object.assign(input, encodeBody(await readBody(parsed[payloadFileField()], deps)));
   delete input[payloadFileField()];
   const result = await callTool(apiBase, WORKFLOW_TOOLS.curl, input, { debug: global.debug });
+  if (result.isError && input["body_base64"] !== void 0 && refusedBase64(result)) {
+    throw binaryUnsupportedError();
+  }
   emit(result.structuredContent);
   return result.isError ? exitCodeForToolError(result.structuredContent) : 0;
+}
+async function readBody(file, deps) {
+  if (file === "-") {
+    const bytes = await (deps.readStdinBytes ?? defaultReadStdinBytes)();
+    return bytes.length > 0 ? bytes : void 0;
+  }
+  if (typeof file !== "string") return void 0;
+  try {
+    return (deps.readFileBytes ?? ((path) => readFileSync4(path)))(file);
+  } catch (cause) {
+    const error2 = new CliError(
+      cause?.code === "ENOENT" ? `No file at '${file}'. Pass --body-file <path> to read a file, or --body-file - to read stdin.` : `Could not read --body-file: ${message(cause)}`,
+      "validation.body_invalid",
+      2
+    );
+    error2.details = { field: "body-file" };
+    throw error2;
+  }
+}
+function encodeBody(bytes) {
+  if (bytes === void 0) return {};
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return { body_base64: Buffer.from(bytes).toString("base64") };
+  }
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text)) {
+    return { body_base64: Buffer.from(bytes).toString("base64") };
+  }
+  return { body: text };
+}
+function refusedBase64(result) {
+  const text = JSON.stringify(result.structuredContent);
+  return /unrecognized key/i.test(text) && text.includes("body_base64");
+}
+function binaryUnsupportedError() {
+  const error2 = new CliError(
+    "This Greenlight install cannot accept binary request bodies yet. Ask your IT admin to upgrade Greenlight, or send a text body.",
+    "validation.body_invalid",
+    2
+  );
+  error2.details = { field: "body-file" };
+  return error2;
+}
+async function defaultReadStdinBytes() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  return Buffer.concat(chunks);
 }
 function readHeadersFile(path, read) {
   let raw;
@@ -17502,6 +17550,9 @@ var EXPIRY_SKEW_MS = 90 * 1e3;
 async function getAccessToken(apiBase, opts = {}) {
   const override = process.env["GREENLIGHT_CLI_TOKEN"];
   if (override) return override;
+  return storedAccessToken(apiBase, opts);
+}
+async function storedAccessToken(apiBase, opts = {}) {
   const record2 = loadOAuthRecord(apiBase);
   const accessToken = record2.tokens?.access_token;
   if (!accessToken) throw notSignedInError();
@@ -17514,12 +17565,28 @@ function nearExpiry(record2) {
   return record2.tokensSavedAt + expiresIn * 1e3 - EXPIRY_SKEW_MS <= Date.now();
 }
 async function refresh(apiBase, record2) {
+  const next = await refreshGrant(apiBase, record2);
+  if (next === void 0) {
+    const peer = loadOAuthRecord(apiBase).tokens;
+    if (peer?.access_token && peer.refresh_token !== record2.tokens?.refresh_token) {
+      return peer.access_token;
+    }
+    throw sessionExpiredError();
+  }
+  return commitRefreshedTokens(apiBase, record2.tokens, next).access_token;
+}
+async function refreshOwnPair(apiBase, record2) {
+  const next = await refreshGrant(apiBase, record2);
+  if (next === void 0) throw sessionExpiredError();
+  commitRefreshedTokens(apiBase, record2.tokens, next);
+  return next;
+}
+async function refreshGrant(apiBase, record2) {
   const refreshToken = record2.tokens?.refresh_token;
   if (!refreshToken || !record2.client) throw sessionExpiredError();
-  let next;
   try {
     const info = await discoverOAuthServerInfo(apiBase);
-    next = await refreshAuthorization(info.authorizationServerUrl, {
+    return await refreshAuthorization(info.authorizationServerUrl, {
       metadata: info.authorizationServerMetadata,
       clientInformation: record2.client,
       refreshToken
@@ -17535,11 +17602,8 @@ async function refresh(apiBase, record2) {
     if (isServerFault(err)) {
       throw new CliError("Greenlight could not refresh your session right now. Retry in a moment.");
     }
-    const peer = loadOAuthRecord(apiBase).tokens;
-    if (peer?.access_token && peer.refresh_token !== refreshToken) return peer.access_token;
-    throw sessionExpiredError();
+    return void 0;
   }
-  return commitRefreshedTokens(apiBase, record2.tokens, next).access_token;
 }
 function isServerFault(err) {
   if (!(err instanceof Error)) return false;
@@ -17620,6 +17684,7 @@ function parseEnvFile(path) {
 }
 function formatSummary(contract) {
   const lines = [];
+  if (contract.ai_granted === true) lines.push("  ai: live (AI key)");
   for (const i of contract.integrations ?? []) {
     lines.push(`  ${credentialName(i)}: ${INTEGRATION_LABEL[i.local] ?? i.local}`);
   }
@@ -17656,7 +17721,8 @@ function parseRunContract(body) {
     expires_at: expiresAt,
     env,
     integrations: asIntegrations(record2["integrations"]),
-    resources: asResources(record2["resources"])
+    resources: asResources(record2["resources"]),
+    ai_granted: record2["ai_granted"] === true
   };
 }
 function asIntegrations(value) {
@@ -17883,6 +17949,26 @@ async function cmdRun(apiBase, opts, devCommand) {
     };
     if (mintedExpiresAt && new Date(mintedExpiresAt) < new Date(contract.expires_at)) {
       contract.expires_at = mintedExpiresAt;
+    }
+  }
+  if (contract.ai_granted === true && opts.appId !== void 0) {
+    const minted = await jsonRequest("POST", `${apiBase}/api/cli/ai-key`, {
+      token,
+      body: { app_id: opts.appId }
+    });
+    ensureOk(minted, "Could not mint the local AI key");
+    const aiKey = readString(minted.body, "ai_key");
+    const aiExpiresAt = readString(minted.body, "expires_at");
+    if (aiKey === void 0) {
+      throw new CliError("AI-key response is malformed (missing ai_key).");
+    }
+    contract.env = {
+      ...contract.env,
+      GREENLIGHT_AI_KEY: aiKey,
+      GREENLIGHT_AI_BASE_URL: `${apiBase}/ai`
+    };
+    if (aiExpiresAt && new Date(aiExpiresAt) < new Date(contract.expires_at)) {
+      contract.expires_at = aiExpiresAt;
     }
   }
   const userEnv = { ...opts.envFile ? parseEnvFile(opts.envFile) : {}, ...opts.env };
@@ -18244,6 +18330,51 @@ var MCP_COMMANDS = {
       }
     }
   },
+  "ai status": {
+    tool: "getAiAccess",
+    summary: "Show an app's AI access: its grant, any open request, and the model aliases it may ask for.",
+    flags: { app: appRequired }
+  },
+  "ai request": {
+    tool: "requestAiAccess",
+    summary: "Ask IT to let an app call models through the AI gateway (always reviewed by IT).",
+    flags: {
+      app: appRequired,
+      capability: {
+        field: "capability",
+        type: "enum",
+        required: true,
+        enumValues: ["chat", "responses", "embeddings", "tool_calls", "json_schema"],
+        describe: "What the app does with the model."
+      },
+      alias: {
+        field: "model_aliases",
+        type: "string",
+        required: true,
+        repeated: true,
+        describe: "A model alias from `ai status`; repeat for several."
+      },
+      usage: {
+        field: "usage",
+        type: "enum",
+        required: true,
+        enumValues: ["interactive_user_request", "background_job"],
+        describe: "Whether a signed-in person waits for the answer, or background work calls it."
+      },
+      "data-class": {
+        field: "data_classes",
+        type: "string",
+        repeated: true,
+        describe: "A class of data sent to the model (internal, confidential); repeat for several."
+      },
+      reason: {
+        field: "reason",
+        type: "string",
+        required: true,
+        describe: "What the app uses the model for, shown to IT. Never include a credential."
+      }
+    }
+  },
   "env list": {
     tool: "envList",
     summary: "Read an app's env contract (values withheld unless --reveal; sensitive always withheld).",
@@ -18557,7 +18688,7 @@ var MCP_COMMANDS = {
         field: "rationale",
         type: "string",
         required: true,
-        describe: "Why this helps future sessions."
+        describe: "Why this helps future sessions. No real values, record ids, personal data or secrets."
       },
       "base-version": {
         field: "base_version",
@@ -18570,7 +18701,7 @@ var MCP_COMMANDS = {
       displayName: "body",
       fileFlag: "body-file",
       required: true,
-      describe: "Markdown proposal body."
+      describe: "Markdown proposal body. Describe shapes, patterns and rules; never sampled values, real record ids, personal data or secrets."
     },
     validate: validateKnowledgeParent
   },
@@ -18868,7 +18999,7 @@ var AUTH_COMMANDS = [
     "Sign in \u2014 your browser first, else a code. Returns quickly; safe to re-run."
   ],
   ["whoami", "Show the signed-in identity."],
-  ["logout", "Remove the stored CLI credentials."]
+  ["logout", "End this sign-in on Greenlight, then remove the stored CLI credentials."]
 ];
 var LOCAL_COMMANDS = [
   [
@@ -19004,16 +19135,90 @@ function clearPending(apiBase) {
 }
 
 // packages/cli/src/commands/logout.ts
-function cmdLogout(apiBase) {
-  withAuthLock(
+var LOGOUT_TIMEOUT_MS = 1e4;
+async function cmdLogout(apiBase) {
+  const record2 = loadOAuthRecord(apiBase);
+  const ending = record2.tokens?.access_token !== void 0 ? record2 : void 0;
+  const server = ending ? await endSignInOnServer(apiBase, ending) : void 0;
+  const signIn = signInOf(ending?.tokens);
+  const removed = withAuthLock(
     apiBase,
     () => {
-      clearOAuthRecord(apiBase);
-      clearPending(apiBase);
+      let cleared = false;
+      updateOAuthRecord(apiBase, (current) => {
+        if (current.tokens !== void 0 && !server?.pairs.some((p) => sameTokens(current.tokens, p)) && (signIn === void 0 || signInOf(current.tokens) !== signIn)) {
+          return current;
+        }
+        cleared = true;
+        return void 0;
+      });
+      if (cleared) clearPending(apiBase);
+      return cleared;
     },
     note
   );
-  note("Logged out \u2014 the CLI credential was removed from this machine.");
+  if (server === void 0) {
+    note("Logged out. There was no CLI credential on this machine.");
+    return;
+  }
+  const kept = removed ? "" : " A newer sign-in finished on this machine while logging out and was kept; run `greenlight logout` again to end it.";
+  switch (server.outcome) {
+    case "ended":
+    case "already_ended":
+      note(
+        removed ? "Logged out. Greenlight ended this sign-in, and its credential was removed from this machine." : `Greenlight ended the earlier sign-in.${kept}`
+      );
+      return;
+    case "unconfirmed":
+      note(
+        "Greenlight would not refresh the earlier sign-in, so logout could not confirm it ended. To check, open Settings \u2192 Plugin sign-ins in the Greenlight dashboard." + kept
+      );
+      return;
+    case "unreachable":
+      note(
+        "Logged out on this machine, but Greenlight could not be reached to end the sign-in. To end it, open Settings \u2192 Plugin sign-ins in the Greenlight dashboard." + kept
+      );
+  }
+}
+async function endSignInOnServer(apiBase, record2) {
+  const pairs = record2.tokens ? [record2.tokens] : [];
+  const post = async (token) => (await jsonRequest("POST", `${apiBase}/api/cli/logout`, {
+    token,
+    timeoutMs: LOGOUT_TIMEOUT_MS
+  })).status;
+  const outcomeOf = (status) => status === 204 ? "ended" : status === 401 ? "already_ended" : "unreachable";
+  try {
+    const status = await post(record2.tokens?.access_token ?? "");
+    if (status !== 401) return { outcome: outcomeOf(status), pairs };
+    const live = await liveTokensOf(apiBase, record2);
+    if (typeof live === "string") return { outcome: live, pairs };
+    pairs.push(live);
+    return { outcome: outcomeOf(await post(live.access_token)), pairs };
+  } catch {
+    return { outcome: "unreachable", pairs };
+  }
+}
+async function liveTokensOf(apiBase, record2) {
+  try {
+    return await refreshOwnPair(apiBase, record2);
+  } catch (err) {
+    if (!(err instanceof CliError) || err.code !== "auth.session_expired") throw err;
+  }
+  const stored = loadOAuthRecord(apiBase).tokens;
+  if (stored === void 0 || sameTokens(stored, record2.tokens)) return "already_ended";
+  const signIn = signInOf(record2.tokens);
+  return signIn !== void 0 && signInOf(stored) === signIn ? stored : "unconfirmed";
+}
+function signInOf(tokens) {
+  const payload = tokens?.access_token.split(".")[1];
+  if (payload === void 0) return void 0;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const id = claims?.session_id;
+    return typeof id === "string" && id.length > 0 ? id : void 0;
+  } catch {
+    return void 0;
+  }
 }
 
 // packages/cli/src/commands/observe-hook.ts
@@ -19162,7 +19367,7 @@ var CLI_CALLS = /(?:^|[;&|(`]|\$\()\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*((?:node
 var COMMAND_END = /[;&|()`<\n]/;
 var VALUE_FIELDS = {
   envSet: ["value"],
-  curlApp: ["headers", "body"],
+  curlApp: ["headers", "body", "body_base64"],
   inspectIntegrationApi: ["headers", "body", "query"],
   inspectAppDb: ["params"],
   inspectIntegrationDb: ["params"],
@@ -20299,17 +20504,17 @@ var LaunchUnavailable = class extends Error {
 };
 async function runLoopbackFlow(apiBase, flow) {
   const { timeoutMs } = flow;
-  const deadlineAt = Date.now() + timeoutMs;
+  const loginAbort = new AbortController();
   let deadlineTimer;
   const deadline = new Promise((_, reject) => {
-    deadlineTimer = setTimeout(() => reject(loginTimedOut()), timeoutMs);
+    deadlineTimer = setTimeout(() => {
+      const error2 = loginTimedOut();
+      reject(error2);
+      loginAbort.abort(error2);
+    }, timeoutMs);
   });
-  if (deadlineTimer && typeof deadlineTimer.unref === "function") deadlineTimer.unref();
-  const fetchWithDeadline = (input, init) => {
-    const remaining = deadlineAt - Date.now();
-    if (remaining <= 0) return Promise.reject(loginTimedOut());
-    return fetch(input, { ...init, signal: AbortSignal.timeout(remaining) });
-  };
+  deadlineTimer?.unref();
+  const fetchWithDeadline = (input, init) => fetch(input, { ...init, signal: loginAbort.signal });
   let abortForLaunch;
   const launchGate = new Promise((_, reject) => {
     abortForLaunch = reject;
@@ -20361,10 +20566,6 @@ async function runLoopbackFlow(apiBase, flow) {
       if (finished !== "AUTHORIZED") throw new CliError("OAuth authorization did not complete.");
       commitCredential(apiBase, provider, flow.releasesInflight);
       note(`Signed in to Greenlight. The CLI credential is stored in ${credentialStoreLabel()}.`);
-    } catch (err) {
-      if (err instanceof LaunchUnavailable) throw err;
-      if (!(err instanceof CliError) && Date.now() >= deadlineAt) throw loginTimedOut();
-      throw err;
     } finally {
       clearInterval(heartbeat);
       loopback.close();
@@ -20908,6 +21109,33 @@ function isHttpUrl(value) {
   }
 }
 
+// packages/cli/src/env-proxy.ts
+import http from "node:http";
+var PROXY_VARIABLES = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+var USE_ENV_PROXY = "--use-env-proxy";
+function nodeAcceptsUseEnvProxy() {
+  const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
+  return major === 22 ? minor >= 21 : major === 24 ? minor >= 5 : major >= 25;
+}
+function useEnvironmentProxy(entry2) {
+  const env = process.env;
+  if (!PROXY_VARIABLES.some((name) => env[name])) return;
+  if (env.NODE_USE_ENV_PROXY !== void 0 || process.execArgv.includes(USE_ENV_PROXY)) return;
+  const node = http;
+  if (typeof node.setGlobalProxyFromEnv === "function") {
+    node.setGlobalProxyFromEnv();
+    return;
+  }
+  if (process.platform === "win32" || !nodeAcceptsUseEnvProxy()) return;
+  process.execve(process.execPath, [
+    process.execPath,
+    USE_ENV_PROXY,
+    ...process.execArgv,
+    entry2,
+    ...process.argv.slice(2)
+  ]);
+}
+
 // packages/cli/src/index.ts
 var SINGLE_WORD_AUTH = /* @__PURE__ */ new Set(["login", "whoami", "logout"]);
 var pairRemovedError = () => new CliError(
@@ -21086,7 +21314,7 @@ async function main(argv) {
         });
       }
     } else if (command === "whoami") await cmdWhoami(apiBase);
-    else cmdLogout(apiBase);
+    else await cmdLogout(apiBase);
     return 0;
   }
   if (command === "doctor") return cmdDoctor(resolveApiBase());
@@ -21112,6 +21340,7 @@ var exitFlushed = (code) => {
 var entry = process.argv[1];
 var isMain = entry !== void 0 && import.meta.url === pathToFileURL(entry).href;
 if (isMain) {
+  useEnvironmentProxy(entry);
   main(process.argv.slice(2)).then((code) => exitFlushed(code)).catch((err) => {
     if (err instanceof CliError) {
       renderCliError(err);
